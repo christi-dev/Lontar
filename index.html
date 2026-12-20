@@ -599,6 +599,7 @@
             const [password, setPassword] = useState("");
             const [loading, setLoading] = useState(false);
             const [pendingLogin, setPendingLogin] = useState(false);
+            const [authError, setAuthError] = useState("");
 
             // Setelah login berhasil & profil termuat, arahkan sesuai role
             useEffect(() => {
@@ -609,26 +610,36 @@
                 }
             }, [pendingLogin, currentUser]);
 
-            const translateError = (msg = "") => {
+            const translateError = (err) => {
+                const msg = String(err?.message || "");
+                if (err?.status === 429) return "Terlalu banyak percobaan. Tunggu sebentar sebelum mencoba lagi.";
+                if (err?.status >= 500 || err?.name === "AuthRetryableFetchError" ||
+                    /failed to fetch|networkerror|network request failed|load failed|timed? ?out/i.test(msg)) {
+                    return navigator.onLine === false
+                        ? "Perangkat sedang offline. Sambungkan kembali ke internet lalu coba lagi."
+                        : "Layanan akun belum bisa dihubungi. Coba lagi sebentar lagi. Anda tidak perlu mengganti kata sandi.";
+                }
                 if (msg.includes("Invalid login credentials")) return "Email atau password salah.";
                 if (msg.includes("Email not confirmed")) return "Email belum dikonfirmasi. Cek kotak masuk email Anda.";
                 if (msg.includes("already registered")) return "Email sudah terdaftar. Silakan login.";
                 if (msg.includes("Password should be")) return "Password minimal 6 karakter.";
-                return msg || "Terjadi kesalahan, coba lagi.";
+                return "Permintaan akun belum berhasil. Periksa data Anda dan coba lagi.";
             };
 
             const handleSubmit = async (e) => {
                 e.preventDefault();
+                if (loading) return;
+                setAuthError("");
                 if (!IS_CONFIGURED) { showToast("Database belum dikonfigurasi."); return; }
                 setLoading(true);
                 try {
                     if (isLogin) {
-                        const { error } = await db.auth.signInWithPassword({ email, password });
+                        const { error } = await db.auth.signInWithPassword({ email: email.trim(), password });
                         if (error) throw error;
                         setPendingLogin(true);
                     } else {
                         const { data, error } = await db.auth.signUp({
-                            email,
+                            email: email.trim(),
                             password,
                             options: { data: { full_name: name } }
                         });
@@ -641,16 +652,26 @@
                         }
                     }
                 } catch (err) {
-                    showToast(translateError(err.message));
+                    setAuthError(translateError(err));
                 } finally {
                     setLoading(false);
                 }
             };
 
             const handleForgot = async () => {
-                if (!email) { showToast("Isi email terlebih dahulu."); return; }
-                const { error } = await db.auth.resetPasswordForEmail(email, { redirectTo: window.location.origin });
-                showToast(error ? translateError(error.message) : "Link reset password telah dikirim ke email Anda.");
+                if (loading) return;
+                if (!email.trim()) { setAuthError("Isi email terlebih dahulu."); return; }
+                setLoading(true);
+                setAuthError("");
+                try {
+                    const { error } = await db.auth.resetPasswordForEmail(email.trim(), { redirectTo: window.location.origin });
+                    if (error) throw error;
+                    showToast("Jika email terdaftar, tautan reset akan dikirim.");
+                } catch (err) {
+                    setAuthError(translateError(err));
+                } finally {
+                    setLoading(false);
+                }
             };
 
             const inputCls = "w-full px-4 py-3 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:border-brand-600";
@@ -686,6 +707,11 @@
                                 placeholder="Minimal 6 karakter" minLength={6} className={inputCls}
                                 autoComplete={isLogin ? "current-password" : "new-password"} required />
                         </div>
+                        {authError && (
+                            <p role="alert" className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-800">
+                                {authError}
+                            </p>
+                        )}
 
                         <button
                             type="submit"
@@ -697,12 +723,13 @@
 
                     <div className="mt-6 text-center space-y-2">
                         <button
-                            onClick={() => setIsLogin(!isLogin)}
+                            disabled={loading}
+                            onClick={() => { setAuthError(""); setIsLogin(!isLogin); }}
                             className="text-xs text-brand-600 font-semibold hover:underline block w-full">
                             {isLogin ? 'Belum punya akun? Daftar di sini' : 'Sudah punya akun? Login'}
                         </button>
                         {isLogin && (
-                            <button onClick={handleForgot} className="text-[11px] text-gray-500 hover:underline">
+                            <button disabled={loading} onClick={handleForgot} className="text-[11px] text-gray-500 hover:underline">
                                 Lupa password?
                             </button>
                         )}

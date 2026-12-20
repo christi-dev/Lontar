@@ -22,5 +22,15 @@ global.fetch=async (url,opt)=>{
  req.body.action='importSnapshot';
  await handler(req,res);
  assert.equal(res.code,400);
+ req.body.action='orders';
+ for(const [upstream,expected] of [[401,401],[429,429],[503,503],[0,503]]) {
+   global.fetch=async (url)=>{
+     assert.ok(url.endsWith('/auth/v1/user'));
+     if(!upstream) throw new TypeError('Failed to fetch');
+     return new Response(null,{status:upstream});
+   };
+   await handler(req,res);
+   assert.equal(res.code,expected);
+ }
  console.log('OK: proxy, auth, role, action allowlist');
 })();
