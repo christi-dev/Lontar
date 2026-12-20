@@ -17,7 +17,7 @@
     <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
     <!-- Babel for JSX -->
     <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
-    <!-- Supabase (database, login, realtime) -->
+    <!-- Supabase Auth, profiles & Storage -->
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <script>
         tailwind.config = {
@@ -95,7 +95,24 @@
             if (diff < 86400) return `${Math.floor(diff / 3600)}j lalu`;
             return formatDate(iso);
         };
+        async function shop(action, input = {}) {
+            try {
+                const session = async () => (await db.auth.getSession()).data.session;
+                const user = await session();
+                const headers = {'Content-Type':'application/json'};
+                if (user) headers.Authorization = 'Bearer ' + user.access_token;
+                const response = await fetch('/api/lontar', {method:'POST', headers, body:JSON.stringify({action,input})});
+                const result = await response.json();
+                if ((await session())?.user.id !== user?.user.id) throw Error('Sesi berubah');
+                if (!response.ok && !result.error) throw Error('Server belum siap');
+                return result;
+            } catch (e) {
+                return {error:{message:'Koneksi gagal. Periksa riwayat pesanan sebelum mencoba kembali.'}};
+            }
+        }
+
         const mapProduct = (p) => ({
+            updated_at: p.updated_at,
             id: p.id,
             name: p.name,
             size: p.size,
@@ -127,7 +144,7 @@
             const [products, setProducts] = useState([]);
             const [productsLoading, setProductsLoading] = useState(true);
             const [cart, setCart] = useState(() => {
-                try { return JSON.parse(localStorage.getItem('lontar_cart') || '[]'); } catch (e) { return []; }
+                try { return JSON.parse(localStorage.getItem('lontar_cart_sheets') || '[]'); } catch (e) { return []; }
             });
             const [orders, setOrders] = useState([]);
             const [activeOrder, setActiveOrder] = useState(null);
@@ -144,23 +161,20 @@
 
             // Simpan keranjang di browser supaya tidak hilang saat refresh
             useEffect(() => {
-                try { localStorage.setItem('lontar_cart', JSON.stringify(cart)); } catch (e) {}
+                try { localStorage.setItem('lontar_cart_sheets', JSON.stringify(cart)); } catch (e) {}
             }, [cart]);
 
             // ---------- PRODUK ----------
             const fetchProducts = useCallback(async () => {
-                const { data, error } = await db.from('products').select('*').order('id');
-                if (error) { console.error("Gagal memuat produk:", error); }
+                const { data, error } = await shop('catalog');
+                if (error) { showToast('Katalog gagal dimuat. ' + error.message); }
                 else setProducts(data.map(mapProduct));
                 setProductsLoading(false);
             }, []);
 
             // ---------- PESANAN ----------
             const fetchOrders = useCallback(async () => {
-                const { data, error } = await db
-                    .from('orders')
-                    .select('*, order_items(*)')
-                    .order('created_at', { ascending: false });
+                const { data, error } = await shop('orders');
                 if (error) { console.error("Gagal memuat pesanan:", error); return; }
                 const mapped = data.map(mapOrder);
                 setOrders(mapped);
@@ -170,9 +184,7 @@
             // ---------- NOTIFIKASI ----------
             const fetchNotifications = useCallback(async (user) => {
                 if (!user) return;
-                let q = db.from('notifications').select('*').order('created_at', { ascending: false }).limit(30);
-                q = user.role === 'admin' ? q.eq('for_admin', true) : q.eq('user_id', user.id);
-                const { data, error } = await q;
+                const { data, error } = await shop('notices');
                 if (error) { console.error("Gagal memuat notifikasi:", error); return; }
                 const mapped = data.map(mapNotif);
                 if (user.role === 'admin') setAdminNotifications(mapped); else setUserNotifications(mapped);
@@ -198,7 +210,7 @@
 
             useEffect(() => {
                 if (!IS_CONFIGURED) { setProductsLoading(false); setAuthReady(true); return; }
-                fetchProducts();
+                // Catalog is requested after session restoration.
                 db.auth.getSession().then(({ data }) => loadProfile(data.session).finally(() => setAuthReady(true)));
                 const { data: sub } = db.auth.onAuthStateChange((event, session) => {
                     if (event === 'SIGNED_IN' || event === 'SIGNED_OUT' || event === 'USER_UPDATED') {
@@ -208,19 +220,25 @@
                 return () => sub.subscription.unsubscribe();
             }, []);
 
-            // Muat pesanan & notifikasi setiap kali user berganti, lalu langganan realtime
+            // Refresh visible pages without subscribing to the old Postgres tables.
             useEffect(() => {
-                if (!currentUser) return;
-                fetchOrders();
-                fetchNotifications(currentUser);
-
-                const channel = db.channel(`live-${currentUser.id}`)
-                    .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, () => fetchOrders())
-                    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'notifications' }, () => fetchNotifications(currentUser))
-                    .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, () => fetchProducts())
-                    .subscribe();
-                return () => { db.removeChannel(channel); };
-            }, [currentUser?.id, currentUser?.role]);
+                if (!authReady || !IS_CONFIGURED) return;
+                const refresh = () => {
+                    if (document.hidden) return;
+                    fetchProducts();
+                    if (currentUser) {
+                        fetchOrders();
+                        fetchNotifications(currentUser);
+                    }
+                };
+                refresh();
+                const timer = setInterval(refresh, 90000);
+                document.addEventListener('visibilitychange', refresh);
+                return () => {
+                    clearInterval(timer);
+                    document.removeEventListener('visibilitychange', refresh);
+                };
+            }, [authReady, currentUser?.id, currentUser?.role]);
 
             const logout = async () => {
                 await db.auth.signOut();
@@ -409,7 +427,7 @@
                     setUserNotifications(userNotifications.map(n => ({...n, read: true})));
                 }
                 if (unreadIds.length > 0) {
-                    const { error } = await db.from('notifications').update({ is_read: true }).in('id', unreadIds);
+                    const { error } = await shop('read', {ids:unreadIds});
                     if (error) console.error("Gagal menandai notifikasi:", error);
                 }
             };
@@ -962,8 +980,18 @@
                 if (cart.length === 0) { showToast("Keranjang masih kosong."); return; }
                 setSubmitting(true);
                 // Pesanan dibuat di server: harga & stok divalidasi oleh database
-                const { data, error } = await db.rpc('place_order', {
-                    p_items: cart.map(i => ({ product_id: i.product.id, quantity: i.quantity })),
+                const items = cart.map(i => ({product_id:i.product.id, quantity:i.quantity, price:i.product.price}));
+                const fingerprint = JSON.stringify([currentUser.id,items,address,paymentMethod]);
+                const key = 'lontar-checkout-' + currentUser.id;
+                const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(fingerprint)))).join('-');
+                let request_id = crypto.randomUUID();
+                try {
+                    const previous = JSON.parse(sessionStorage.getItem(key) || 'null');
+                    if (previous?.hash === hash) request_id = previous.request_id;
+                    sessionStorage.setItem(key, JSON.stringify({hash,request_id}));
+                } catch {}
+                const { data, error } = await shop('checkout', {
+                    request_id, p_items:items,
                     p_address: address,
                     p_payment_method: paymentMethod
                 });
@@ -974,7 +1002,8 @@
                     return;
                 }
 
-                setActiveOrder(mapOrder({ ...data, order_items: cart.map(i => ({ product_name: i.product.name, quantity: i.quantity, price: i.product.price })) }));
+                try { sessionStorage.removeItem(key); } catch {}
+                setActiveOrder(mapOrder(data));
                 setCart([]);
                 fetchOrders();
                 fetchProducts();
@@ -1217,8 +1246,7 @@
             const updateOrderStatus = async (orderId, newStatus) => {
                 const prev = orders;
                 setOrders(orders.map(o => o.id === orderId ? { ...o, status: newStatus } : o));
-                // Notifikasi ke customer dibuat otomatis oleh trigger di database
-                const { error } = await db.from('orders').update({ status: newStatus }).eq('id', orderId);
+                const { error } = await shop('status', {id:orderId, status:newStatus});
                 if (error) {
                     setOrders(prev);
                     showToast(`Gagal mengubah status: ${error.message}`);
@@ -1241,9 +1269,7 @@
                     description: editing.description.trim(),
                     is_active: editing.is_active
                 };
-                const { error } = editing.id
-                    ? await db.from('products').update(payload).eq('id', editing.id)
-                    : await db.from('products').insert(payload);
+                const { error } = await shop('save', {id:editing.id, version:editing.updated_at, product:payload});
                 setSaving(false);
                 if (error) { showToast(`Gagal menyimpan produk: ${error.message}`); return; }
                 showToast(`Produk "${payload.name}" berhasil disimpan!`);
@@ -1253,7 +1279,7 @@
 
             const deleteProduct = async (product) => {
                 if (!window.confirm(`Hapus produk "${product.name}"? Riwayat pesanan lama tetap tersimpan.`)) return;
-                const { error } = await db.from('products').delete().eq('id', product.id);
+                const { error } = await shop('remove', {id:product.id, version:product.updated_at});
                 if (error) { showToast(`Gagal menghapus: ${error.message}`); return; }
                 showToast(`Produk "${product.name}" dihapus.`);
                 fetchProducts();
@@ -1471,7 +1497,7 @@
                         </div>
                     </div>
                     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 border-t border-brand-700 pt-6 text-center text-xs text-brand-200">
-                        © 2026 Lontar Cake Papua. All rights reserved. Database by Supabase.
+                        © 2026 Lontar Cake Papua. All rights reserved. Produk & pesanan • Google Sheets.
                     </div>
                 </footer>
             );
