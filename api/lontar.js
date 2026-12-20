@@ -13,7 +13,9 @@ module.exports = async function handler(req,res) {
     let actor=null;
     if(req.headers.authorization){
       const headers={apikey:SUPABASE_PUBLIC_KEY,Authorization:req.headers.authorization};
-      const auth=await fetch(base+'/auth/v1/user',{headers});
+      const auth=await fetch(base+'/auth/v1/user',{headers,signal:AbortSignal.timeout(8000)}).catch(()=>null);
+      if(!auth || auth.status>=500) return fail(503,'Layanan akun belum bisa dihubungi. Coba lagi sebentar lagi.');
+      if(auth.status===429) return fail(429,'Terlalu banyak permintaan. Tunggu sebentar sebelum mencoba lagi.');
       if(!auth.ok) return fail(401,'Silakan login ulang');
       const {id}=await auth.json();
       if(!id) return fail(401,'Login tidak valid');
